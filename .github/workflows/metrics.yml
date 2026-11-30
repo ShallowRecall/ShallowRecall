@@ -6,6 +6,13 @@
 #   镜像实例也会返回 "No GitHub API tokens found" 错误卡。
 #   改为在仓库内生成，产物走 GitHub 自己的 CDN，不受第三方限流影响。
 #
+# 为什么不直接 `uses: lowlighter/metrics@latest`？
+#   官方 action 做的事就是：拉预构建镜像 ghcr.io/lowlighter/metrics:v3.34-beta，再 docker run 它。
+#   但上游 2023-12 起停更，habits / achievements 两个插件已被 GitHub 的接口变更弄坏，
+#   卡片里会显示 Unexpected error。修好的文件放在 .github/metrics-patch/（说明见其中的 README），
+#   需要覆盖进镜像才能生效，官方 action 没有这个入口，所以这里自己 docker run，
+#   并把容器入口换成补丁目录里的 run.mjs（覆盖文件 → 补齐默认配置 → 启动官方入口）。
+#
 # 使用前必读：
 #   本工作流需要仓库 Secret `METRICS_TOKEN`（一个 Personal Access Token）。
 #   创建路径：GitHub → Settings → Developer settings → Personal access tokens
@@ -32,50 +39,80 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Generate GitHub metrics
-        uses: lowlighter/metrics@latest
+      # 只是为了取出 .github/metrics-patch/ 下的补丁文件
+      - name: Check out plugin patches
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
+
+      # 与官方 action 的 run.sh 做同样的事：写 .env → docker run。
+      # 镜像标签写死：补丁是针对这个版本写的，换镜像前先对照 .github/metrics-patch/README.md
+      - name: Generate GitHub metrics
+        env:
+          # ── 下面这些就是官方 action 的 with: 配置 ──────────────────────
+          # 键名 = 配置名大写加 INPUT_ 前缀（容器按这个名字读取）
           # 需要仓库 Secret METRICS_TOKEN
-          token: ${{ secrets.METRICS_TOKEN }}
+          INPUT_TOKEN: ${{ secrets.METRICS_TOKEN }}
+          # 用 workflow 自带的 token 提交产物（官方 action 的默认行为）
+          INPUT_COMMITTER_TOKEN: ${{ github.token }}
           # 统计的目标用户（对于主页仓库，等同于仓库所有者）
-          user: ShallowRecall
+          INPUT_USER: ShallowRecall
           # 输出文件名，README 中通过 /github-metrics.svg 引用
-          filename: github-metrics.svg
-          template: classic
+          INPUT_FILENAME: github-metrics.svg
+          INPUT_TEMPLATE: classic
           # 基础信息：头部 / 活动 / 社区 / 仓库 / 元数据
-          base: header, activity, community, repositories, metadata
-          config_timezone: Asia/Shanghai
+          INPUT_BASE: header, activity, community, repositories, metadata
+          INPUT_CONFIG_TIMEZONE: Asia/Shanghai
           # 以较宽的双栏布局渲染，效果更好
-          config_display: large
+          INPUT_CONFIG_DISPLAY: large
 
           # ── 语言统计 ────────────────────────────────────────────────
-          plugin_languages: yes
-          plugin_languages_limit: 8
-          plugin_languages_sections: most-used
-          plugin_languages_details: bytes-size, percentage
+          INPUT_PLUGIN_LANGUAGES: yes
+          INPUT_PLUGIN_LANGUAGES_LIMIT: 8
+          INPUT_PLUGIN_LANGUAGES_SECTIONS: most-used
+          INPUT_PLUGIN_LANGUAGES_DETAILS: bytes-size, percentage
           # 忽略纯静态/样式语言，避免占比失真
-          plugin_languages_ignored: html, css, scss, less, jupyter notebook
-          plugin_languages_indepth: no
+          INPUT_PLUGIN_LANGUAGES_IGNORED: html, css, scss, less, jupyter notebook
+          INPUT_PLUGIN_LANGUAGES_INDEPTH: no
 
           # ── 贡献日历（近半年）────────────────────────────────────────
-          plugin_isocalendar: yes
-          plugin_isocalendar_duration: half-year
+          INPUT_PLUGIN_ISOCALENDAR: yes
+          INPUT_PLUGIN_ISOCALENDAR_DURATION: half-year
 
           # ── 编码习惯 ────────────────────────────────────────────────
-          plugin_habits: yes
-          plugin_habits_days: 14
-          plugin_habits_facts: yes
-          plugin_habits_charts: yes
+          INPUT_PLUGIN_HABITS: yes
+          INPUT_PLUGIN_HABITS_DAYS: 14
+          INPUT_PLUGIN_HABITS_FACTS: yes
+          INPUT_PLUGIN_HABITS_CHARTS: yes
 
           # ── 精选 Star 仓库 ──────────────────────────────────────────
-          plugin_stars: yes
-          plugin_stars_limit: 4
+          INPUT_PLUGIN_STARS: yes
+          INPUT_PLUGIN_STARS_LIMIT: 4
 
           # ── 成就徽章 ────────────────────────────────────────────────
-          plugin_achievements: yes
-          plugin_achievements_threshold: C
-          plugin_achievements_secrets: yes
-          plugin_achievements_display: compact
+          INPUT_PLUGIN_ACHIEVEMENTS: yes
+          INPUT_PLUGIN_ACHIEVEMENTS_THRESHOLD: C
+          INPUT_PLUGIN_ACHIEVEMENTS_SECRETS: yes
+          INPUT_PLUGIN_ACHIEVEMENTS_DISPLAY: compact
 
           # 某个插件因权限不足失败时照常渲染其余部分，不整体报错
-          plugins_errors_fatal: no
+          INPUT_PLUGINS_ERRORS_FATAL: no
+
+          # 容器的时区（官方 action 同样把 config_timezone 传成 TZ）
+          TZ: Asia/Shanghai
+        run: |
+          IMAGE="ghcr.io/lowlighter/metrics:v3.34-beta"
+          ENV_FILE="$RUNNER_TEMP/metrics.env"
+          trap 'rm -f "$ENV_FILE"' EXIT
+
+          # 容器通过 INPUT_* 环境变量读配置，值需要 URL 编码（与官方 run.sh 一致）
+          env | grep '^INPUT_' | jq -Rr 'split("=") | "\(.[0])=\(.[1:] | join("=") | @uri)"' > "$ENV_FILE"
+          # 提交产物时还需要 GitHub 的事件与仓库信息（GITHUB_* 等，与官方 run.sh 相同的前缀匹配）
+          env | grep -E '^(GITHUB|ACTIONS|CI|TZ)' >> "$ENV_FILE"
+
+          docker pull "$IMAGE"
+          docker run --init --rm \
+            --volume "$GITHUB_EVENT_PATH:$GITHUB_EVENT_PATH" \
+            --volume "$GITHUB_WORKSPACE/.github/metrics-patch:/patches:ro" \
+            --env-file "$ENV_FILE" \
+            --entrypoint node "$IMAGE" /patches/run.mjs
